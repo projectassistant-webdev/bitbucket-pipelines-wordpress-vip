@@ -1,0 +1,475 @@
+# WordPress VIP Production Pipeline
+# Maintained by Project Assistant - https://github.com/projectassistant-webdev/
+# Features: VIP Go compliance, PHPCS, PHPUnit, Capistrano deployment, Security scanning
+
+image: projectassistant/wordpress-vip:8.2
+
+definitions:
+  caches:
+    composer: ~/.composer/cache
+    node: node_modules
+    yarn: ~/.cache/yarn
+    bundler: vendor/bundle
+
+  services:
+    mysql:
+      image: mysql:8.0
+      variables:
+        MYSQL_DATABASE: 'wordpress_test'
+        MYSQL_ROOT_PASSWORD: 'root'
+        MYSQL_USER: 'wp_user'
+        MYSQL_PASSWORD: 'wp_password'
+      
+    redis:
+      image: redis:7-alpine
+
+  steps:
+    - step: &install-dependencies
+        name: 📦 Install Dependencies
+        size: 2x
+        caches:
+          - composer
+          - node
+          - yarn
+          - bundler
+        script:
+          # PHP Dependencies
+          - echo "📦 Installing PHP dependencies..."
+          - composer install --no-scripts --no-progress --prefer-dist --optimize-autoloader
+          
+          # Ruby Dependencies (for Capistrano)
+          - echo "💎 Installing Ruby dependencies..."
+          - bundle config set path 'vendor/bundle'
+          - bundle install --jobs=4 --retry=3
+          
+          # Node.js Dependencies (for theme building)
+          - |
+            if [ -d "wp-content/themes" ]; then
+              echo "🎨 Installing theme dependencies..."
+              find wp-content/themes -name "package.json" -exec dirname {} \; | while read theme_dir; do
+                echo "Installing dependencies for $theme_dir"
+                cd "$theme_dir"
+                if [ -f "yarn.lock" ]; then
+                  yarn install --frozen-lockfile
+                elif [ -f "package-lock.json" ]; then
+                  npm ci --prefer-offline --no-audit
+                else
+                  npm install
+                fi
+                cd - > /dev/null
+              done
+            fi
+        artifacts:
+          - vendor/**
+          - node_modules/**
+          - wp-content/themes/*/node_modules/**
+          - .bundle/**
+
+    - step: &vip-standards-check
+        name: 🔍 WordPress VIP Standards Check
+        caches:
+          - composer
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "vendor" ]; then
+              composer install --no-scripts --no-progress --prefer-dist
+            fi
+            
+          # Configure PHPCS with VIP standards
+          - echo "⚙️ Configuring PHPCS with VIP standards..."
+          - vendor/bin/phpcs --config-set installed_paths vendor/wp-coding-standards/wpcs,vendor/automattic/vipwpcs,vendor/phpcompatibility/phpcompatibility-wp
+          - vendor/bin/phpcs --config-set default_standard WordPress-VIP-Go
+          
+          # Run VIP Go standards check
+          - echo "🔍 Running WordPress VIP Go standards check..."
+          - vendor/bin/phpcs --standard=WordPress-VIP-Go --report=summary --report-file=phpcs_summary.txt .
+          - vendor/bin/phpcs --standard=WordPress-VIP-Go --report=checkstyle --report-file=phpcs_checkstyle.xml .
+          - vendor/bin/phpcs --standard=WordPress-VIP-Go --report=junit --report-file=phpcs_junit.xml .
+          
+          # Additional VIP-specific checks
+          - echo "🏥 VIP-specific validation..."
+          - |
+            # Check for prohibited functions
+            if grep -r "file_get_contents\|curl_exec\|eval\|create_function" --include="*.php" .; then
+              echo "❌ Prohibited functions detected!"
+              exit 1
+            fi
+            
+          # Check for direct database queries
+          - |
+            if grep -r "\$wpdb->query\|\$wpdb->prepare.*UPDATE\|\$wpdb->prepare.*DELETE" --include="*.php" . | grep -v "phpcs:ignore"; then
+              echo "⚠️ Direct database queries detected - ensure they're VIP-approved"
+            fi
+            
+        after-script:
+          # Generate standards summary
+          - |
+            if [ -f "phpcs_summary.txt" ]; then
+              echo "📊 PHPCS Standards Summary:"
+              cat phpcs_summary.txt
+              ERROR_COUNT=$(grep -o "ERRORS: [0-9]*" phpcs_summary.txt | grep -o "[0-9]*" || echo "0")
+              WARNING_COUNT=$(grep -o "WARNINGS: [0-9]*" phpcs_summary.txt | grep -o "[0-9]*" || echo "0")
+              echo "Total Errors: $ERROR_COUNT, Warnings: $WARNING_COUNT"
+            fi
+            
+        artifacts:
+          - phpcs_summary.txt
+          - phpcs_checkstyle.xml
+          - phpcs_junit.xml
+
+    - step: &security-vulnerability-scan
+        name: 🔒 Security Vulnerability Scan
+        caches:
+          - composer
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "vendor" ]; then
+              composer install --no-scripts --no-progress --prefer-dist
+            fi
+            
+          # Composer security audit
+          - echo "🔍 Running Composer security audit..."
+          - composer audit --no-dev --format=json > composer_audit.json || echo "Audit completed with findings"
+          
+          # WordPress-specific security checks
+          - echo "🛡️ WordPress security scanning..."
+          - |
+            # Check for hardcoded credentials
+            if grep -ri "password.*=.*['\"]" --include="*.php" . | grep -v "phpcs:ignore"; then
+              echo "⚠️ Potential hardcoded credentials detected"
+            fi
+            
+          # Check for SQL injection patterns
+          - |
+            if grep -r "SELECT.*\$_GET\|SELECT.*\$_POST" --include="*.php" . | grep -v "phpcs:ignore\|wpdb->prepare"; then
+              echo "❌ Potential SQL injection vulnerability detected!"
+              exit 1
+            fi
+            
+          # Check for XSS vulnerabilities
+          - |
+            if grep -r "echo.*\$_GET\|echo.*\$_POST\|print.*\$_GET\|print.*\$_POST" --include="*.php" . | grep -v "esc_html\|esc_attr\|wp_kses"; then
+              echo "⚠️ Potential XSS vulnerability - ensure proper escaping"
+            fi
+            
+        artifacts:
+          - composer_audit.json
+          - security-scan.log
+
+    - step: &unit-tests
+        name: 🧪 PHPUnit Tests
+        size: 2x
+        caches:
+          - composer
+        services:
+          - mysql
+          - redis
+        script:
+          # Install dependencies if not available
+          - |
+            if [ ! -d "vendor" ]; then
+              composer install --no-scripts --no-progress --prefer-dist
+            fi
+            
+          # Set up test environment
+          - echo "🏗️ Setting up WordPress test environment..."
+          - export WP_TESTS_DIR=/tmp/wordpress-tests-lib
+          - export WP_CORE_DIR=/tmp/wordpress
+          - |
+            # Set up database connection
+            export DB_NAME=wordpress_test
+            export DB_USER=wp_user  
+            export DB_PASSWORD=wp_password
+            export DB_HOST=localhost
+            export WP_DEBUG=true
+            export WP_DEBUG_LOG=true
+            
+          # Copy test configuration
+          - |
+            if [ -f "wp-config-test.php" ]; then
+              cp wp-config-test.php wp-config.php
+            fi
+            
+          # Install WordPress test suite if needed
+          - |
+            if [ ! -d "$WP_TESTS_DIR" ]; then
+              echo "📥 Installing WordPress test suite..."
+              bash bin/install-wp-tests.sh $DB_NAME $DB_USER $DB_PASSWORD $DB_HOST latest
+            fi
+            
+          # Run PHPUnit tests
+          - echo "🧪 Running PHPUnit tests..."
+          - vendor/bin/phpunit --configuration phpunit.xml --coverage-clover coverage.xml --log-junit phpunit_results.xml
+          
+          # Coverage threshold check
+          - |
+            if [ -f "coverage.xml" ]; then
+              echo "📊 Checking coverage thresholds..."
+              php -r "
+                \$xml = simplexml_load_file('coverage.xml');
+                \$metrics = \$xml->project->metrics;
+                \$line_rate = (float)\$metrics['statements'] > 0 ? (float)\$metrics['coveredstatements'] / (float)\$metrics['statements'] : 0;
+                \$percentage = round(\$line_rate * 100, 2);
+                echo 'Line coverage: ' . \$percentage . '%\n';
+                if (\$percentage < 70) {
+                  echo 'Coverage below 70% threshold\n';
+                  exit(1);
+                }
+              "
+            fi
+            
+        after-script:
+          - |
+            echo "🧪 PHPUnit Test Results:"
+            if [ -f "phpunit_results.xml" ]; then
+              TESTS=$(grep -o 'tests="[0-9]*"' phpunit_results.xml | grep -o '[0-9]*' || echo "0")
+              FAILURES=$(grep -o 'failures="[0-9]*"' phpunit_results.xml | grep -o '[0-9]*' || echo "0")
+              ERRORS=$(grep -o 'errors="[0-9]*"' phpunit_results.xml | grep -o '[0-9]*' || echo "0")
+              echo "Tests: $TESTS, Failures: $FAILURES, Errors: $ERRORS"
+            fi
+            
+        artifacts:
+          - coverage.xml
+          - phpunit_results.xml
+          - coverage/**
+
+    - step: &theme-build
+        name: 🎨 Build Theme Assets
+        caches:
+          - node
+          - yarn
+        script:
+          # Build all themes that have build processes
+          - |
+            echo "🎨 Building theme assets..."
+            find wp-content/themes -name "package.json" -exec dirname {} \; | while read theme_dir; do
+              echo "Building theme: $theme_dir"
+              cd "$theme_dir"
+              
+              # Install dependencies if needed
+              if [ ! -d "node_modules" ]; then
+                if [ -f "yarn.lock" ]; then
+                  yarn install --frozen-lockfile
+                elif [ -f "package-lock.json" ]; then
+                  npm ci --prefer-offline --no-audit
+                else
+                  npm install
+                fi
+              fi
+              
+              # Run build command if it exists
+              if npm run | grep -q "build"; then
+                echo "Running build for $(basename $theme_dir)"
+                npm run build
+              fi
+              
+              # Run theme-specific tests if they exist
+              if npm run | grep -q "test"; then
+                echo "Running tests for $(basename $theme_dir)"
+                npm run test
+              fi
+              
+              cd - > /dev/null
+            done
+            
+        artifacts:
+          - wp-content/themes/*/dist/**
+          - wp-content/themes/*/build/**
+
+    - step: &deploy-staging
+        name: 🚀 Deploy to Staging
+        deployment: staging
+        trigger: manual
+        caches:
+          - bundler
+        script:
+          # Install Ruby dependencies if not available
+          - |
+            if [ ! -d "vendor/bundle" ]; then
+              bundle config set path 'vendor/bundle'
+              bundle install --jobs=4 --retry=3
+            fi
+            
+          # Pre-deployment checks
+          - echo "🔍 Pre-deployment validation..."
+          - |
+            # Verify required files exist
+            if [ ! -f "config/deploy.rb" ]; then
+              echo "❌ Capistrano deploy.rb not found!"
+              exit 1
+            fi
+            
+          # Run database backup
+          - echo "💾 Creating database backup..."
+          - bundle exec cap staging database:backup || echo "Backup failed - continuing"
+          
+          # Deploy to staging
+          - echo "🚀 Deploying to staging environment..."
+          - bundle exec cap staging deploy
+          
+          # Post-deployment health checks
+          - |
+            if [ "$STAGING_URL" ]; then
+              echo "🏥 Running staging health checks..."
+              sleep 30
+              curl -f "$STAGING_URL" || echo "⚠️ Staging health check failed"
+              curl -f "$STAGING_URL/wp-admin/" || echo "⚠️ WordPress admin not accessible"
+            fi
+            
+        after-script:
+          - echo "✅ Staging deployment completed"
+          - bundle exec cap staging deploy:log_revision
+
+    - step: &deploy-production
+        name: 🌟 Deploy to Production
+        deployment: production
+        trigger: manual
+        caches:
+          - bundler
+        script:
+          # Install Ruby dependencies if not available
+          - |
+            if [ ! -d "vendor/bundle" ]; then
+              bundle config set path 'vendor/bundle'
+              bundle install --jobs=4 --retry=3
+            fi
+            
+          # Enhanced pre-deployment checks for production
+          - echo "🔍 Enhanced production validation..."
+          - |
+            # Verify VIP compliance
+            if [ ! -f "phpcs_summary.txt" ]; then
+              echo "❌ PHPCS validation required for production deployment"
+              exit 1
+            fi
+            
+            # Check for critical errors
+            if grep -q "ERROR" phpcs_summary.txt; then
+              echo "❌ PHPCS errors must be resolved before production deployment"
+              exit 1
+            fi
+            
+          # Production database backup
+          - echo "💾 Creating production database backup..."
+          - bundle exec cap production database:backup
+          
+          # Deploy to production
+          - echo "🌟 Deploying to production environment..."
+          - bundle exec cap production deploy
+          
+          # Comprehensive health checks
+          - |
+            if [ "$PRODUCTION_URL" ]; then
+              echo "🏥 Running comprehensive production health checks..."
+              sleep 45
+              
+              # Basic connectivity
+              curl -f "$PRODUCTION_URL" || (echo "❌ Production site not responding" && exit 1)
+              
+              # WordPress admin accessibility  
+              curl -f "$PRODUCTION_URL/wp-admin/" || echo "⚠️ WordPress admin check"
+              
+              # RSS feed validation
+              curl -f "$PRODUCTION_URL/feed/" || echo "⚠️ RSS feed check"
+              
+              # Search functionality
+              curl -f "$PRODUCTION_URL/?s=test" || echo "⚠️ Search functionality check"
+            fi
+            
+        after-script:
+          - echo "✅ Production deployment completed"
+          - bundle exec cap production deploy:log_revision
+          - |
+            # Notify team of successful deployment
+            echo "🎉 Production deployment successful!"
+            echo "Deployed commit: $BITBUCKET_COMMIT"
+            echo "Build number: $BITBUCKET_BUILD_NUMBER"
+
+pipelines:
+  default:
+    - step: *install-dependencies
+    - parallel:
+        - step: *vip-standards-check
+        - step: *security-vulnerability-scan
+    - step: *unit-tests
+    - step: *theme-build
+
+  branches:
+    main:
+      - step: *install-dependencies
+      - parallel:
+          - step: *vip-standards-check
+          - step: *security-vulnerability-scan
+      - step: *unit-tests
+      - step: *theme-build
+      - step: *deploy-production
+      
+    staging:
+      - step: *install-dependencies
+      - parallel:
+          - step: *vip-standards-check
+          - step: *security-vulnerability-scan
+      - step: *unit-tests
+      - step: *theme-build
+      - step: *deploy-staging
+      
+    develop:
+      - step: *install-dependencies
+      - parallel:
+          - step: *vip-standards-check
+          - step: *security-vulnerability-scan
+      - step: *unit-tests
+      - step: *theme-build
+      - step: *deploy-staging
+
+  pull-requests:
+    '**':
+      - step: *install-dependencies
+      - parallel:
+          - step: *vip-standards-check
+          - step: *security-vulnerability-scan
+      - step: *unit-tests
+      - step: *theme-build
+      - step:
+          name: 🔍 PR Quality Report
+          script:
+            - echo "📊 Pull Request Quality Summary"
+            - |
+              if [ -f "phpcs_summary.txt" ]; then
+                echo "PHPCS Results:"
+                cat phpcs_summary.txt
+              fi
+            - |
+              if [ -f "phpunit_results.xml" ]; then
+                echo "PHPUnit Results:"
+                grep -o 'tests="[0-9]*"' phpunit_results.xml | grep -o '[0-9]*' || echo "0"
+              fi
+            - echo "✅ Quality checks completed for PR #${BITBUCKET_PR_ID}"
+
+  custom:
+    full-security-audit:
+      - step: *install-dependencies
+      - step: *vip-standards-check
+      - step: *security-vulnerability-scan
+      - step:
+          name: 🔒 Enhanced Security Audit
+          script:
+            - echo "🔍 Running enhanced security audit..."
+            - composer audit --format=table
+            # Add additional security scanning tools here
+            
+    rollback-production:
+      - step:
+          name: ↩️ Rollback Production
+          deployment: production
+          trigger: manual
+          caches:
+            - bundler
+          script:
+            - bundle config set path 'vendor/bundle'
+            - bundle install --jobs=4 --retry=3
+            - echo "↩️ Rolling back production deployment..."
+            - bundle exec cap production deploy:rollback
+            - echo "✅ Production rollback completed"
